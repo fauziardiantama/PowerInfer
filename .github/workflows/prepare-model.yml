@@ -21,9 +21,18 @@ jobs:
           python3 -m venv .venv
           .venv/bin/pip install -U pip numpy gguf huggingface_hub tqdm
 
-      - name: Build host Linux llama-cli
+      - name: Build host Linux llama-cli (with ARM64 gate_exps bundle layout)
         working-directory: smallthinker
         run: |
+          python3 -c '
+          p = "src/llama-model.cpp"
+          s = open(p).read()
+          old = "#ifdef __ARM_ARCH\n                            builder.append("
+          new = "#if 1\n                            builder.append("
+          assert old in s, "ARM_ARCH builder.append pattern not found"
+          open(p, "w").write(s.replace(old, new, 1))
+          '
+
           cmake -B build_host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_FLAGS="-include stdlib.h -include stdint.h" \
@@ -40,7 +49,7 @@ jobs:
         working-directory: smallthinker
         run: |
           source .venv/bin/activate
-          mkdir -p models models/expert_bundle models_ready
+          mkdir -p models models_ready
 
           hf download Tiiny/SmallThinker-4BA0.6B-Instruct-GGUF \
             --include "*Q4_0*.powerinfer.gguf" \
@@ -50,7 +59,7 @@ jobs:
           echo "Using GGUF: $GGUF_FILE"
           test -n "$GGUF_FILE"
 
-          GENERATE_EXPERT_BUNDLE=models/expert_bundle \
+          GENERATE_EXPERT_BUNDLE=models_ready/expert_bundle \
             ./build_host/bin/llama-cli \
             -m "$GGUF_FILE" \
             --temp 0.6 --top-p 0.95 --top-k 20 \
@@ -58,11 +67,12 @@ jobs:
             -t 4 -n 4 -no-cnv \
             -p "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
 
+          test -s models_ready/expert_bundle
+
           python3 get_no_moe_weights_ffn.py \
             "$GGUF_FILE" \
             models_ready/smallthinker-4b-q4_0-no-moe.powerinfer.gguf
 
-          tar -cf models_ready/expert_bundle.tar -C models expert_bundle
           ls -lh models_ready
 
       - name: Upload split model files
