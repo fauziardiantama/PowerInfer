@@ -18,7 +18,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build make
 
-      - name: Cross-compile libaio and liburing into NDK sysroot
+      - name: Cross-compile static libaio and liburing into NDK sysroot
         run: |
           export NDK="$ANDROID_NDK_LATEST_HOME"
           export TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
@@ -40,6 +40,9 @@ jobs:
           make -C src prefix="$TOOLCHAIN/sysroot/usr" install
           popd
 
+          # Force static linking by removing shared .so files from NDK sysroot
+          rm -f "$TOOLCHAIN/sysroot/usr/lib/libaio.so"* "$TOOLCHAIN/sysroot/usr/lib/liburing.so"*
+
       - name: Configure and compile smallthinker (arm64-v8a)
         working-directory: smallthinker
         run: |
@@ -60,6 +63,7 @@ jobs:
             -DGGML_CPU_AARCH64=OFF
 
           cmake --build build_a --config RelWithDebInfo --target llama-cli -j$(nproc)
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build_a/bin/llama-cli | grep NEEDED
 
       - name: Upload Android binary
         uses: actions/upload-artifact@v4
