@@ -17,14 +17,17 @@ jobs:
         working-directory: smallthinker
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libaio-dev liburing-dev python3-pip
-          pip install -r requirements.txt huggingface_hub
+          sudo apt-get install -y cmake ninja-build libaio-dev liburing-dev python3-venv
+          python3 -m venv .venv
+          .venv/bin/pip install -U pip numpy gguf huggingface_hub tqdm
 
       - name: Build host Linux llama-cli
         working-directory: smallthinker
         run: |
           cmake -B build_host -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_FLAGS="-include stdlib.h -include stdint.h" \
+            -DCMAKE_CXX_FLAGS="-include stdlib.h -include stdint.h" \
             -DGGML_OPENMP=OFF \
             -DLLAMA_CURL=OFF \
             -DBUILD_SHARED_LIBS=OFF \
@@ -36,7 +39,9 @@ jobs:
       - name: Download Q4_0 model and split MoE weights
         working-directory: smallthinker
         run: |
+          source .venv/bin/activate
           mkdir -p models models/expert_bundle models_ready
+
           hf download Tiiny/SmallThinker-4BA0.6B-Instruct-GGUF \
             --include "*Q4_0*.powerinfer.gguf" \
             --local-dir models
