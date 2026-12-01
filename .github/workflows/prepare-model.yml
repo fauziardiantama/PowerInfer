@@ -1,0 +1,67 @@
+name: Prepare SmallThinker Q4_0 Split
+
+on:
+  workflow_dispatch:
+
+jobs:
+  split-model:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build and Python dependencies
+        working-directory: smallthinker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libaio-dev liburing-dev python3-pip
+          pip install -r requirements.txt huggingface_hub
+
+      - name: Build host Linux llama-cli
+        working-directory: smallthinker
+        run: |
+          cmake -B build_host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_CURL=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DAZ_ENABLE_PERFETTO=OFF \
+            -DPOWERINFER_NO_FFN_REPACK=ON \
+            -DPOWERINFER_WITH_TRACING=OFF
+          cmake --build build_host --target llama-cli -j$(nproc)
+
+      - name: Download Q4_0 model and split MoE weights
+        working-directory: smallthinker
+        run: |
+          mkdir -p models models/expert_bundle models_ready
+          hf download Tiiny/SmallThinker-4BA0.6B-Instruct-GGUF \
+            --include "*Q4_0*.powerinfer.gguf" \
+            --local-dir models
+
+          GGUF_FILE=$(ls models/*Q4_0*.powerinfer.gguf | head -n 1)
+          echo "Using GGUF: $GGUF_FILE"
+          test -n "$GGUF_FILE"
+
+          GENERATE_EXPERT_BUNDLE=models/expert_bundle \
+            ./build_host/bin/llama-cli \
+            -m "$GGUF_FILE" \
+            --temp 0.6 --top-p 0.95 --top-k 20 \
+            --samplers "penalties;temperature;top_k;top_p" \
+            -t 4 -n 4 -no-cnv \
+            -p "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n"
+
+          python3 get_no_moe_weights_ffn.py \
+            "$GGUF_FILE" \
+            models_ready/smallthinker-4b-q4_0-no-moe.powerinfer.gguf
+
+          tar -cf models_ready/expert_bundle.tar -C models expert_bundle
+          ls -lh models_ready
+
+      - name: Upload split model files
+        uses: actions/upload-artifact@v4
+        with:
+          name: smallthinker-q4_0-split
+          path: smallthinker/models_ready/
