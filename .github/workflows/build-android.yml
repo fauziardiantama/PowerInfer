@@ -40,8 +40,187 @@ jobs:
           make -C src prefix="$TOOLCHAIN/sysroot/usr" install
           popd
 
-          # Force static linking by removing shared .so files from NDK sysroot
           rm -f "$TOOLCHAIN/sysroot/usr/lib/libaio.so"* "$TOOLCHAIN/sysroot/usr/lib/liburing.so"*
+
+      - name: Replace io_uring backend with O_DIRECT pread worker pool
+        working-directory: smallthinker
+        run: |
+          cat << 'INNER_HPP' > powerinfer/moe_sparse_pipeline/moe_sparse_pipeline/iou.hpp
+          #pragma once
+
+          #include <cstddef>
+          #include <string>
+          #include <vector>
+          #include <deque>
+          #include <mutex>
+          #include <condition_variable>
+          #include <thread>
+
+          namespace moe_sparse_pipeline {
+
+          struct IOUring {
+              using CallbackFn = void(void *user_data);
+
+              int fd = -1;
+              size_t n_inflight = 0;
+
+              explicit IOUring(const std::string &path, size_t queue_depth = 64);
+              ~IOUring();
+
+              void enqueue_read(void *buffer, size_t offset, size_t size, void *user_data, CallbackFn *callback);
+              void submit_and_wait(size_t wait_nr);
+              size_t reap();
+
+          private:
+              struct RequestData {
+                  void *buffer = nullptr;
+                  size_t offset = 0;
+                  size_t read_size = 0;
+                  void *user_data = nullptr;
+                  CallbackFn *callback = nullptr;
+              };
+
+              void worker_loop();
+
+              bool use_direct = true;
+              bool stop = false;
+              std::mutex mtx;
+              std::condition_variable cv_req;
+              std::condition_variable cv_done;
+              std::deque<RequestData> pending_queue;
+              std::deque<RequestData> completed_queue;
+              std::vector<std::thread> workers;
+          };
+
+          }
+          INNER_HPP
+
+          cat << 'INNER_CPP' > powerinfer/moe_sparse_pipeline/iou.cpp
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <cerrno>
+          #include <cstdio>
+          #include <cstdlib>
+
+          #include "powerinfer-log.hpp"
+          #include "moe_sparse_pipeline/iou.hpp"
+
+          namespace moe_sparse_pipeline {
+
+          IOUring::IOUring(const std::string &path, size_t /*queue_depth*/) {
+              fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+              if (fd < 0 && errno == EINVAL) {
+                  use_direct = false;
+                  fd = open(path.c_str(), O_RDONLY);
+              }
+              POWERINFER_ASSERT(fd >= 0);
+
+              constexpr size_t num_workers = 4;
+              workers.reserve(num_workers);
+              for (size_t i = 0; i < num_workers; ++i) {
+                  workers.emplace_back(&IOUring::worker_loop, this);
+              }
+          }
+
+          IOUring::~IOUring() {
+              {
+                  std::lock_guard<std::mutex> lock(mtx);
+                  stop = true;
+              }
+              cv_req.notify_all();
+              for (auto &w : workers) {
+                  if (w.joinable()) {
+                      w.join();
+                  }
+              }
+              if (fd != -1) {
+                  close(fd);
+                  fd = -1;
+              }
+          }
+
+          void IOUring::worker_loop() {
+              while (true) {
+                  RequestData req;
+                  {
+                      std::unique_lock<std::mutex> lock(mtx);
+                      cv_req.wait(lock, [this] { return stop || !pending_queue.empty(); });
+                      if (stop && pending_queue.empty()) {
+                          return;
+                      }
+                      req = pending_queue.front();
+                      pending_queue.pop_front();
+                  }
+
+                  size_t total = 0;
+                  while (total < req.read_size) {
+                      ssize_t ret = pread(
+                          fd,
+                          static_cast<char *>(req.buffer) + total,
+                          req.read_size - total,
+                          static_cast<off_t>(req.offset + total)
+                      );
+                      if (ret < 0) {
+                          if (errno == EINTR) {
+                              continue;
+                          }
+                          fprintf(stderr, "pread error: expect %zu, got %zd (errno=%d)\n", req.read_size, ret, errno);
+                          abort();
+                      }
+                      if (ret == 0) {
+                          fprintf(stderr, "pread unexpected EOF at offset %zu\n", req.offset + total);
+                          abort();
+                      }
+                      total += static_cast<size_t>(ret);
+                  }
+
+                  if (!use_direct) {
+                      posix_fadvise(fd, static_cast<off_t>(req.offset), static_cast<off_t>(req.read_size), POSIX_FADV_DONTNEED);
+                  }
+
+                  {
+                      std::lock_guard<std::mutex> lock(mtx);
+                      completed_queue.push_back(req);
+                  }
+                  cv_done.notify_one();
+              }
+          }
+
+          void IOUring::enqueue_read(void *buffer, size_t offset, size_t size, void *user_data, CallbackFn *callback) {
+              n_inflight++;
+              {
+                  std::lock_guard<std::mutex> lock(mtx);
+                  pending_queue.push_back(RequestData{buffer, offset, size, user_data, callback});
+              }
+              cv_req.notify_one();
+          }
+
+          void IOUring::submit_and_wait(size_t wait_nr) {
+              if (wait_nr > n_inflight) {
+                  wait_nr = n_inflight;
+              }
+              if (wait_nr == 0) {
+                  return;
+              }
+              std::unique_lock<std::mutex> lock(mtx);
+              cv_done.wait(lock, [this, wait_nr] { return completed_queue.size() >= wait_nr; });
+          }
+
+          size_t IOUring::reap() {
+              std::deque<RequestData> done;
+              {
+                  std::lock_guard<std::mutex> lock(mtx);
+                  done.swap(completed_queue);
+              }
+              for (auto &req : done) {
+                  req.callback(req.user_data);
+              }
+              n_inflight -= done.size();
+              return done.size();
+          }
+
+          }
+          INNER_CPP
 
       - name: Configure and compile smallthinker (arm64-v8a)
         working-directory: smallthinker
